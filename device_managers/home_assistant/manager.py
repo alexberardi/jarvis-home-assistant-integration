@@ -126,6 +126,31 @@ class HomeAssistantDeviceManager(IJarvisDeviceManager):
         logger.info("Home Assistant device list complete", device_count=len(devices))
         return devices
 
+    async def watch_states(self):
+        """Each entity whose state changes, as Home Assistant reports it (SDK 0.32.0): a chart
+        records the change at once instead of at the next 5-minute reading. Only a change to
+        what get_state shows counts (an attribute it doesn't read, a last_reported tick, don't)."""
+        import asyncio
+
+        from ha_shared.catalogue import to_state
+        from ha_shared.home_assistant_service import HomeAssistantService
+
+        while True:
+            try:
+                service = HomeAssistantService()
+                break
+            except ValueError:  # not set up yet: wait rather than end (a watcher that ends is failing)
+                await asyncio.sleep(60)
+
+        def shown(entity_id: str, st: dict | None) -> dict | None:
+            if not st:
+                return None
+            return to_state(entity_id, st.get("state"), st.get("attributes") or {})
+
+        async for entity_id, old, new in service.watch_state_changes():
+            if shown(entity_id, old) != shown(entity_id, new):
+                yield entity_id
+
     async def get_state(self, device: DeviceManagerDevice) -> dict | None:
         """The entity's state in catalogue fields (ha_shared.catalogue.to_state)."""
         from ha_shared.catalogue import to_state
