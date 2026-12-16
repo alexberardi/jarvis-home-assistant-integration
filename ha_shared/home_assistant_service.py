@@ -14,7 +14,7 @@ import json
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Any, Dict, List, Optional
+from typing import Any, AsyncIterator, Dict, List, Optional, Tuple
 
 import httpx
 
@@ -105,6 +105,10 @@ _WS_TIMEOUT_SECONDS = 30
 
 # Max attempts to match a WebSocket response by message ID
 _MAX_RESPONSE_ATTEMPTS = 100
+
+# watch_state_changes: the first retry after a drop (doubling to the max).
+_WATCH_RETRY_SECONDS = 5.0
+_WATCH_RETRY_MAX_SECONDS = 300.0
 
 
 class LightAction(Enum):
@@ -378,6 +382,54 @@ class HomeAssistantService:
             raise ValueError(f"Unexpected auth response: {auth_result.get('type')}")
 
         logger.debug("HA WebSocket authenticated", ha_version=auth_result.get("ha_version"))
+
+    async def watch_state_changes(self) -> AsyncIterator[Tuple[str, Optional[Dict[str, Any]], Optional[Dict[str, Any]]]]:
+        """Each state_changed event as (entity_id, old_state, new_state), for as long as it runs.
+
+        One WebSocket subscription, reconnecting after a drop with a growing delay; it never
+        returns on its own (the node counts a watcher that keeps ending as a failing package)."""
+        delay = _WATCH_RETRY_SECONDS
+        while True:
+            try:
+                if not self._ws_url:
+                    raise ValueError("HOME_ASSISTANT_WS_URL not configured")
+                import websockets
+
+                async with websockets.connect(self._ws_url, max_size=_WS_MAX_MESSAGE_BYTES) as websocket:
+                    await self._authenticate(websocket, self._api_key)
+                    await self._subscribe(websocket, "state_changed")
+                    logger.info("HA watching for state changes")
+                    delay = _WATCH_RETRY_SECONDS
+                    while True:
+                        msg = json.loads(await websocket.recv())
+                        if msg.get("type") != "event":
+                            continue
+                        data = (msg.get("event") or {}).get("data") or {}
+                        entity_id = data.get("entity_id")
+                        if isinstance(entity_id, str) and entity_id:
+                            yield entity_id, data.get("old_state"), data.get("new_state")
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                logger.warning("HA state watch dropped", error=str(e), error_type=type(e).__name__)
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, _WATCH_RETRY_MAX_SECONDS)
+
+    async def _subscribe(self, websocket: Any, event_type: str) -> None:
+        """Subscribe to one event type and wait for HA to confirm it."""
+        if self._message_id_lock is None:
+            self._message_id_lock = asyncio.Lock()
+        async with self._message_id_lock:
+            self._message_id += 1
+            msg_id = self._message_id
+        await websocket.send(json.dumps({"id": msg_id, "type": "subscribe_events", "event_type": event_type}))
+        for _ in range(_MAX_RESPONSE_ATTEMPTS):
+            msg = json.loads(await asyncio.wait_for(websocket.recv(), timeout=_WS_TIMEOUT_SECONDS))
+            if msg.get("id") == msg_id:
+                if not msg.get("success", True):
+                    raise ValueError(f"Subscribe failed: {msg.get('error', {}).get('message')}")
+                return
+        raise ValueError(f"Did not receive response for message ID {msg_id}")
 
     async def _send_command(self, websocket: Any, command_type: str) -> Any:
         """Send a command and wait for the response.
